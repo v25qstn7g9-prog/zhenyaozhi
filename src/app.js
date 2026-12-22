@@ -749,7 +749,6 @@
         '<div class="sub">' + esc(lost>0.05 ? L('home_cheer') : L('home_cheerStart')) + '</div>' +
         '<div class="bar"><i style="width:'+pct.toFixed(0)+'%"></i></div>' +
         '<div class="bar-labels"><span>'+kgShort(mem.profile.startWeight)+'kg</span><span>'+esc(L('home_toGoal',{x:kgShort(goalDist)}))+'</span><span>'+kgShort(mem.profile.goalWeight)+'kg</span></div>' +
-        '<img class="hero-cat" src="cat.webp?v=1" alt="" aria-hidden="true" onerror="this.remove()">' +
       '</div>' +
       '<div class="card">' +
         '<h2>'+esc(L('home_trendTitle'))+'</h2>' +
@@ -2181,10 +2180,6 @@
     var streak = mem.weights.length ? Math.max(1, daysBetween(mem.weights[0].date, todayISO)) : 1;
     document.getElementById('dayBadge').textContent = L('dayBadge', {n:streak});
   }
-
-  // Keep the page at 1:1 — iOS Safari ignores user-scalable=no, so block pinch here too (double-tap zoom is off via touch-action in the CSS).
-  ['gesturestart','gesturechange','gestureend'].forEach(function(t){ document.addEventListener(t, function(e){ e.preventDefault(); }, {passive:false}); });
-  document.addEventListener('touchmove', function(e){ if (e.touches && e.touches.length > 1) e.preventDefault(); }, {passive:false});
 
   initPersistence().then(function(){
     LANG = (mem.profile && mem.profile.lang) || 'zh';
