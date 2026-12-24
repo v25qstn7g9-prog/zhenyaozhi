@@ -292,3 +292,42 @@ test('a backup that finishes after a new change does not stop the leave prompt (
     assert.equal(await leaveAsks(), true, 'a new change after the backup asks again');
   } finally { await context.close(); }
 });
+
+test('home shortcuts open the relevant logs and only render the selected view', async () => {
+  const { context, page } = await fresh();
+  try {
+    await page.click('#quickWeight');
+    await page.fill('#wf-weight', '73.2');
+    await page.click('#wf-save');
+    await page.waitForSelector('#weightSummary:has-text("73.2")');
+    assert.equal(await page.locator('#view-weight > *').count(), 0);
+    await page.click('#weightSummary');
+    await page.waitForSelector('#view-weight.active');
+    await page.click('[data-nav=home]');
+    await page.click('#shotSummary');
+    await page.waitForSelector('#view-shot.active');
+  } finally { await context.close(); }
+});
+
+test('SheetJS loads only for imports, retries offline, and reuses same-date rows', async () => {
+  const { context, page } = await fresh();
+  try {
+    assert.equal(await page.locator('script[src*="xlsx"]').count(), 0);
+    let requests = 0;
+    await page.route('**/xlsx.full.min.js', route => ++requests === 1 ? route.abort() : route.fulfill({
+      contentType: 'application/javascript',
+      body: `window.XLSX={read:()=>({Sheets:{data:{}},SheetNames:['data']}),utils:{
+        sheet_to_json:()=>[['Date','Weight'],['2020-01-01',80],['2020-01-01',79]]}}`
+    }));
+    await page.click('[data-nav=settings]');
+    const file = { name: 'inbody.csv', mimeType: 'text/csv', buffer: Buffer.from('Date,Weight') };
+    await page.locator('#inbodyFileInput').setInputFiles(file);
+    await page.waitForSelector('#inbodyMsg:has-text("網路連線")');
+    await page.locator('#inbodyFileInput').setInputFiles(file);
+    await page.click('#__confirmBtn');
+    await page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).weights.some(w => w.date === '2020-01-01'), KEY);
+    const imported = JSON.parse(await stored(page)).weights.filter(w => w.date === '2020-01-01');
+    assert.deepEqual(imported.map(w => w.weightKg), [79]);
+    assert.equal(requests, 2);
+  } finally { await context.close(); }
+});

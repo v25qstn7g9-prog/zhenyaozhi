@@ -377,6 +377,24 @@
     return isNaN(n) ? null : n;
   }
 
+  // Only the InBody importer needs SheetJS. A failed request can be retried.
+  var sheetLibrary;
+  function loadSheetLibrary(){
+    if (window.XLSX) return Promise.resolve();
+    if (!sheetLibrary) sheetLibrary = new Promise(function(resolve, reject){
+      var script = document.createElement('script');
+      script.src = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
+      script.onerror = function(){
+        script.remove();
+        sheetLibrary = null;
+        reject(new Error('import_offline'));
+      };
+      script.onload = function(){ if (window.XLSX) resolve(); else script.onerror(); };
+      document.head.appendChild(script);
+    });
+    return sheetLibrary;
+  }
+
   function parseInBodyFile(file){
     return new Promise(function(resolve, reject){
       var isCsv = /\.csv$/i.test(file.name);
@@ -427,8 +445,11 @@
 
   async function importInBodyRows(rows){
     var skipped = 0;
+    // Preserve the first measurement per day, including new rows in this import.
+    var byDate = new Map();
+    mem.weights.forEach(function(w){ if (!byDate.has(w.date)) byDate.set(w.date, w); });
     rows.forEach(function(rec){
-      var existing = mem.weights.find(function(w){ return w.date===rec.date; });
+      var existing = byDate.get(rec.date);
       if (existing){
         var candidate = Object.assign({}, existing, {
           weightKg: rec.weightKg,
@@ -444,6 +465,7 @@
         var fresh = Object.assign({id:uuid()}, rec);
         if (!RECORDS.isWeight(fresh)){ skipped++; return; }
         mem.weights.push(fresh);
+        byDate.set(fresh.date, fresh);
       }
     });
     sortData();
@@ -537,7 +559,7 @@
   var chartSeq = 0;
   function lineChart(points, opts){
     opts = opts || {};
-    var W = 340, H = opts.height || 190, padL=40, padR=14, padT=50, padB=26;
+    var W = 340, H = opts.height || 190, padL=40, padR=14, padT=opts.compact?14:50, padB=26;
     if (!points.length){
       return '<svg class="chart" viewBox="0 0 '+W+' '+H+'"><text x="'+(W/2)+'" y="'+(H/2)+'" text-anchor="middle" font-size="13">'+esc(L('chart_empty'))+'</text></svg>';
     }
@@ -555,7 +577,7 @@
     function Y(y){ return H-padB - (y-yMin)/(yMax-yMin) * (H-padT-padB); }
 
     var d = points.map(function(p,i){
-      return (i===0?'M':'L') + X(new Date(p.date).getTime()).toFixed(1) + ' ' + Y(p.value).toFixed(1);
+      return (i===0?'M':'L') + X(xs[i]).toFixed(1) + ' ' + Y(p.value).toFixed(1);
     }).join(' ');
     var area = d + ' L' + X(xs[xs.length-1]).toFixed(1) + ' ' + (H-padB) + ' L' + X(xs[0]).toFixed(1) + ' ' + (H-padB) + ' Z';
 
@@ -589,8 +611,11 @@
       '</linearGradient></defs>' +
       grid + goalLine +
       '<path d="'+area+'" fill="url(#'+gid+')"/>' +
+      (points.length<=14 ? points.slice(0,-1).map(function(p,i){
+        return '<circle cx="'+X(xs[i]).toFixed(1)+'" cy="'+Y(p.value).toFixed(1)+'" r="3.5" fill="var(--accent)"/>';
+      }).join('') : '') +
       '<path d="'+d+'" fill="none" stroke="var(--accent)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>' +
-      tip +
+      (opts.compact ? '' : tip) +
       '<circle cx="'+lx.toFixed(1)+'" cy="'+ly.toFixed(1)+'" r="5.5" fill="var(--surface)" stroke="var(--accent)" stroke-width="2.6"/>' +
       xLabels +
       '</svg>';
@@ -735,7 +760,7 @@
     var bmi = currentBMI();
     var spent = spendTotal();
     var perKg = (lost>0.05 && spent>0) ? (spent/lost) : null;
-    var chartPts = mem.weights.map(function(w){ return {date:w.date, value:w.weightKg}; }).slice(-30);
+    var chartPts = mem.weights.slice(-30).map(function(w){ return {date:w.date, value:w.weightKg}; });
 
     var banner = (mem.profile.seeded && !demoBannerDismissed) ?
       '<div class="banner"><span>'+esc(L('home_banner'))+'</span><button id="dismissBanner">'+esc(L('home_bannerBtn'))+'</button></div>' : '';
@@ -743,18 +768,24 @@
     document.getElementById('view-home').innerHTML =
       banner +
       '<div class="hero">' +
-        '<div class="cd-chip'+(cd<0?' overdue':'')+'"><b>'+Math.abs(cd)+'</b><small>'+esc(L('days_unit'))+'</small><div>'+esc(cd<0?L('home_overdueShort'):L('home_cdShort'))+'</div></div>' +
-        '<div class="eyebrow">'+ICON.down+esc(L('home_lost'))+'</div>' +
-        '<div class="big">'+ (lost>=0?'−':'+') + kgShort(Math.abs(lost)) + '<span>kg</span></div>' +
-        '<div class="sub">' + esc(lost>0.05 ? L('home_cheer') : L('home_cheerStart')) + '</div>' +
-        '<div class="bar"><i style="width:'+pct.toFixed(0)+'%"></i></div>' +
-        '<div class="bar-labels"><span>'+kgShort(mem.profile.startWeight)+'kg</span><span>'+esc(L('home_toGoal',{x:kgShort(goalDist)}))+'</span><span>'+kgShort(mem.profile.goalWeight)+'kg</span></div>' +
-        '<img class="hero-cat" src="cat.webp?v=1" alt="" aria-hidden="true" onerror="this.remove()">' +
+        '<div class="hero-body">' +
+          '<div class="eyebrow">'+esc(L('home_lost'))+'</div>' +
+          '<div class="big">'+ (lost===0?'':lost>0?'−':'+') + kgShort(Math.abs(lost)) + '<span>kg</span></div>' +
+          '<button type="button" id="shotSummary" class="cd-chip'+(cd<0?' overdue':'')+'">' +
+            '<span>'+esc(cd<0?L('home_overdueShort'):L('home_cdShort'))+' ›</span>' +
+            '<b>'+(cd===0?esc(L('home_due')):Math.abs(cd)+'<small>'+esc(L('days_unit'))+'</small>')+'</b>' +
+            '<span>'+esc(fmtMD(nd))+'</span>' +
+          '</button>' +
+          '<img class="hero-cat" src="cat.webp?v=1" alt="" aria-hidden="true" onerror="this.remove()">' +
+        '</div>' +
+        '<div class="goal-track"><div class="bar"><i style="width:'+pct.toFixed(0)+'%"></i></div>' +
+        '<div class="bar-labels"><span>'+kgShort(mem.profile.startWeight)+' kg</span><span>'+esc(L('home_toGoal',{x:kgShort(goalDist)}))+'</span><span>'+kgShort(mem.profile.goalWeight)+' kg</span></div></div>' +
       '</div>' +
-      '<div class="card">' +
-        '<h2>'+esc(L('home_trendTitle'))+'</h2>' +
-        '<p class="card-sub">'+esc(L('home_chartSub',{n:chartPts.length}))+'</p>' +
-        lineChart(chartPts, {goal:mem.profile.goalWeight}) +
+      '<div class="card trend-card">' +
+        '<div class="trend-head"><div><h2>'+esc(L('home_trendTitle'))+'</h2>' +
+        '<p class="card-sub">'+esc(L('home_chartSub',{n:chartPts.length}))+'</p></div>' +
+        '<button id="weightSummary" aria-label="'+esc(L('home_details'))+'">'+(lw ? '<span>'+esc(fmtMD(lw.date))+'</span><strong>'+fmtKg(lw.weightKg)+' kg</strong>' : '')+'<span aria-hidden="true">›</span></button></div>' +
+        lineChart(chartPts, {goal:mem.profile.goalWeight, compact:true, height:151}) +
       '</div>' +
       '<div class="action-row">' +
         '<button class="btn" id="quickShot">'+ICON.syringe+esc(L('home_quickShot').replace('＋ ',''))+'</button>' +
@@ -767,6 +798,8 @@
         '<div class="stat-tile tappable" id="perKgTile" role="button" tabindex="0"><div class="label">'+esc(L('perkg_label'))+'</div><div class="value">'+(perKg!=null?('<small>$</small>'+Math.round(perKg).toLocaleString('en-US')):'—')+'</div></div>' +
       '</div>';
 
+    document.getElementById('shotSummary').onclick = function(){ switchView('shot'); };
+    document.getElementById('weightSummary').onclick = function(){ switchView('weight'); };
     var bn = document.getElementById('dismissBanner');
     if (bn) bn.onclick = function(){ demoBannerDismissed = true; renderHome(); };
     document.getElementById('quickShot').onclick = openInjectionForm;
@@ -957,7 +990,7 @@
             if (!ok){ msg.style.color='var(--warn)'; msg.textContent=L('msg_restoreFailed'); return; }
             LANG = mem.profile.lang || LANG;
             updateNavLabels(); updateDayBadge();
-            renderHome(); renderWeight(); renderShot(); renderLedger(); renderSettings();
+            setTitle('settings'); renderSettings();
             var restored = document.getElementById('backupMsg');
             restored.style.color='var(--accent-text)'; restored.textContent=L('msg_restored',backupCounts(mem));
           });
@@ -1099,7 +1132,7 @@
     };
     document.getElementById('remindToggle').onkeydown = function(e){ if (e.key==='Enter' || e.key===' '){ e.preventDefault(); this.onclick(); } };
 
-    function refreshAll(){ renderHome(); renderWeight(); renderShot(); renderLedger(); }
+
 
     document.getElementById('exportFileBtn').onclick = function(){
       var btn = this, orig = btn.textContent;
@@ -1123,7 +1156,7 @@
       if (!f) return;
       msg.style.color = 'var(--ink-faint)';
       msg.textContent = L('msg_inbodyParsing');
-      parseInBodyFile(f).then(function(res){
+      loadSheetLibrary().then(function(){ return parseInBodyFile(f); }).then(function(res){
         if (res.unmatched || !res.rows.length){
           msg.style.color = 'var(--warn)';
           msg.textContent = L('msg_inbodyNoColumns');
@@ -1135,12 +1168,12 @@
             var imported = res.rows.length - (skipped||0);
             msg.style.color = skipped ? 'var(--warn)' : 'var(--accent-text)';
             msg.textContent = skipped ? L('msg_inbodyImportedSkipped', {n:imported, skipped:skipped}) : L('msg_inbodyImported', {n:imported});
-            refreshAll(); renderSettings();
+            updateDayBadge();
           });
         });
-      }).catch(function(){
+      }).catch(function(error){
         msg.style.color = 'var(--warn)';
-        msg.textContent = L('msg_inbodyBadFile');
+        msg.textContent = L(error.message==='import_offline'?'msg_inbodyOffline':'msg_inbodyBadFile');
       });
     };
     document.getElementById('clearBtn').onclick = function(){
@@ -1148,7 +1181,7 @@
       confirmInline(msg, L('msg_confirmClear'), L('msg_confirmClearBtn'), function(){
         clearAllData().then(function(){
           msg.style.color='var(--accent-text)'; msg.textContent=L('msg_cleared');
-          refreshAll();
+          updateDayBadge();
         });
       });
     };
@@ -1361,7 +1394,7 @@
       if (!RECORDS.isWeight(rec)){ document.getElementById('wf-msg').textContent = L('msg_invalidValues'); return; }
       mem.profile.fatUnit = fatUnit; mem.profile.muscleUnit = muscleUnit;
       addWeight(rec).then(function(){
-        closeSheet(); renderHome(); renderWeight(); updateDayBadge();
+        closeSheet(); if (currentView==='home') renderHome(); else renderWeight(); updateDayBadge();
       });
     };
   }
@@ -1525,7 +1558,7 @@
       };
       if (!RECORDS.isInjection(rec)){ msgEl.textContent = L('msg_invalidValues'); return false; }
       addInjection(rec).then(function(){
-        closeSheet(); renderHome(); renderShot(); setTitle(currentView);
+        closeSheet(); if (currentView==='home') renderHome(); else renderShot(); setTitle(currentView);
       });
     });
   }
@@ -1662,7 +1695,7 @@
       };
       if (!RECORDS.isPurchase(rec)){ msgEl.textContent = L('msg_invalidValues'); return; }
       addPurchase(rec);
-      closeSheet(); renderLedger(); renderHome();
+      closeSheet(); renderLedger();
     };
   }
 
@@ -2146,6 +2179,8 @@
     refreshToday();
     if (recoveryRaw!==null) name = 'settings';
     updateDayBadge();
+    if (currentView!==name) window.scrollTo(0,0);
+    document.documentElement.lang = LANG==='en'?'en':'zh-Hant';
     currentView = name;
     document.querySelectorAll('.view').forEach(function(v){ v.classList.toggle('active', v.getAttribute('data-view')===name); });
     document.querySelectorAll('nav.bottom button').forEach(function(b){
